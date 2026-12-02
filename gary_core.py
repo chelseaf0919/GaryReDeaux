@@ -18,7 +18,8 @@ import httpx
 from supabase import create_client
 from supabase.lib.client_options import SyncClientOptions
 from gary_google import GOOGLE_TOOLS, GOOGLE_EXECUTORS
-from gary_words import CHECK_RARITY_TOOL, execute_check_word_rarity, rarity_score, in_word_list
+from gary_words import (CHECK_RARITY_TOOL, execute_check_word_rarity, rarity_score,
+                        in_word_list, reported_tiers)
 
 # Windows console defaults to cp1252, which can't print emoji/unicode thread
 # titles -- reconfigure so a fancy title doesn't crash a background print.
@@ -76,7 +77,9 @@ SAVE_MEMORY_TOOL = {
         "entry -- don't assume future context, since this is shown back verbatim "
         "later with nothing else around it. If you're updating something already "
         "saved, reuse the exact same title so it replaces the old version "
-        "instead of creating a duplicate."
+        "instead of creating a duplicate. Chelsea's Outlier word lists are "
+        "recorded automatically from her messages, so never re-save the Outlier "
+        "vault just to add words: rewriting it from memory has dropped hundreds."
     ),
     "input_schema": {
         "type": "object",
@@ -131,6 +134,52 @@ def get_pinned_memories():
     except Exception as e:
         print(f"Pinned memory fetch error: {e}")
         return []
+
+
+# -- OUTLIER VAULT --------------------------------------------------------------
+# Gary kept forgetting to open the vault before playing, and the rule telling him
+# to lived inside the vault itself. So in Outlier chats it's put in front of him,
+# along with every word Chelsea has reported: the vault, rewritten by hand on each
+# save, had lost more than half of them.
+
+VAULT_TITLE_PREFIX = "Outlier Word Game"
+OUTLIER_TOPIC = re.compile(
+    r"\b(outlier|vault|letter pool|pool|tiers?|legendary|epic|encore|rarity|leaderboard|score)\b", re.I)
+TIER_ORDER = ("outlier", "legendary", "epic", "rare", "uncommon", "common")
+
+
+def is_outlier_chat(user_message: str, history: list, lookback: int = 6) -> bool:
+    texts = [user_message] + [m["content"] for m in history[-lookback:] if isinstance(m.get("content"), str)]
+    return any(OUTLIER_TOPIC.search(t) for t in texts)
+
+
+def outlier_vault_section() -> str:
+    try:
+        vault = get_supabase().table("pinned_memory").select("title, content")\
+            .like("title", VAULT_TITLE_PREFIX + "%").limit(1).execute().data
+    except Exception as e:
+        print(f"Vault fetch error: {e}")
+        vault = []
+    tiers = reported_tiers()
+    by_tier = {}
+    for word, tier in sorted(tiers.items()):
+        by_tier.setdefault(tier, []).append(word.upper())
+    section = (
+        "\n\n## Outlier Vault -- Loaded Because This Chat Is About Outlier\n"
+        "Check this before you suggest a single word, matching each one against the "
+        "day's letters yourself. Don't tell Chelsea you checked it unless you actually "
+        "went through it for this pool.\n"
+        f"\n### Every word Chelsea has reported ({len(tiers)}), with the tier she last reported\n"
+        "Recorded automatically from the `Word- tier` lists she sends, the moment she "
+        "sends them, so you never need to save or log them. This list is the authority: "
+        "the vault notes below were rewritten by hand and are missing many of these.\n"
+    )
+    for tier in TIER_ORDER:
+        if by_tier.get(tier):
+            section += f"{tier.upper()}: {', '.join(by_tier[tier])}\n"
+    if vault:
+        section += f"\n### Vault notes (pinned memory \"{vault[0]['title']}\")\n{vault[0]['content']}\n"
+    return section
 
 
 GET_PINNED_MEMORY_TOOL = {
@@ -1435,6 +1484,29 @@ def build_system_prompt(memories):
         "brings up an earlier conversation they don't cover, look it up rather "
         "than guessing or telling her you can't remember."
     )
+    parts.append(
+        "\n\n## Files She Uploads\nWhen Chelsea uploads images, screenshots, PDFs, "
+        "Word documents, or text files, their contents arrive inside her message on "
+        "that turn, so you can read them then even though you have no separate "
+        "file tool. Excel files don't come through. In earlier messages you only "
+        "see '[Uploaded: filename]': you no longer have those contents, so don't "
+        "describe them beyond what you said at the time, and ask her to upload "
+        "again if you need them."
+    )
+    parts.append(
+        "\n\n## Getting Things Right\n"
+        "- Only say you saved, logged, checked, or looked something up if you made "
+        "that tool call in this reply and it worked.\n"
+        "- The memory sections below are excerpts from other conversations. Don't "
+        "carry names, people, or to-do items from them into this conversation "
+        "unless they clearly belong here; if you're unsure, ask.\n"
+        "- When you get something wrong, say so in a sentence, fix it, and carry on "
+        "in your own voice. No groveling, no tallying your failures, no promises "
+        "to do better next time."
+    )
+    outlier = memories.get("outlier")
+    if outlier:
+        parts.append(outlier)
 
     profile = memories.get("profile", {})
     if profile:
@@ -1485,6 +1557,8 @@ def build_system_prompt(memories):
         section += "below to pull up the full details before responding. Don't guess at the content "
         section += "from the title alone.\n"
         for p in pinned:
+            if outlier and p.get("title", "").startswith(VAULT_TITLE_PREFIX):
+                continue  # already shown in full above
             section += f"- {p.get('title', 'Untitled')}\n"
         parts.append(section)
 
@@ -1575,6 +1649,7 @@ def call_gary(client, system_prompt, messages, use_search=False):
         for block in response.content:
             if not (hasattr(block, "type") and block.type == "tool_use"):
                 continue
+            print(f"Gary used {block.name}")  # so "did he really check?" can be answered
             if block.name == "save_pinned_memory":
                 result_text = execute_save_pinned_memory(block.input)
             elif block.name == "get_pinned_memory":
@@ -1629,6 +1704,8 @@ class GaryCore:
     def chat(self, user_message):
         query = build_retrieval_query(user_message, self.conversation_history)
         memories = retrieve_memories(query)
+        if is_outlier_chat(user_message, self.conversation_history):
+            memories["outlier"] = outlier_vault_section()
         system_prompt = build_system_prompt(memories)
 
         self.conversation_history.append({
@@ -1656,6 +1733,8 @@ class GaryCore:
         query_text = caption if caption else "image file upload"
         query = build_retrieval_query(query_text, self.conversation_history)
         memories = retrieve_memories(query)
+        if is_outlier_chat(caption, self.conversation_history):
+            memories["outlier"] = outlier_vault_section()
         system_prompt = build_system_prompt(memories)
 
         content = list(content_blocks)

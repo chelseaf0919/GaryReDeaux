@@ -210,6 +210,7 @@
 <script>
   let currentThreadId = null;
   let isLoading = false;
+  let sendSeq = 0;  // bumped per send, so an older reply recovery knows to stop
   let recognition = null;
   let isListening = false;
   let voiceEnabled = false;
@@ -701,6 +702,7 @@
     if (empty) empty.remove();
     appendMessage('user', msg, new Date().toISOString());
     showTyping();
+    const sentAt = Date.now(), seq = ++sendSeq;
     try {
       const res = await fetch('/api/chat', {
         method: 'POST',
@@ -725,12 +727,39 @@
       }
     } catch(e) {
       hideTyping();
-      appendMessage('gary', '*Something went wrong. Gary appears to be indisposed.*', null);
+      recoverReply(currentThreadId, seq, m => m.content === msg, sentAt);
     }
     isLoading = false;
     document.getElementById('sendBtn').disabled = false;
     document.getElementById('uploadBtn').disabled = false;
     scrollToBottom();
+  }
+
+  // Phones drop the request when you switch apps mid-reply, but the server still
+  // finishes and saves Gary's answer, so fetch it from the saved chat instead.
+  async function recoverReply(threadId, seq, isMine, sentAt) {
+    if (!threadId) {
+      appendMessage('gary', "*Lost the connection. If Gary answered, it's in the sidebar as a new chat.*", null);
+      loadThreads();
+      return;
+    }
+    appendMessage('gary', '*Lost the connection. Fetching his reply...*', null);
+    for (let i = 0; i < 36; i++) {  // up to 3 minutes
+      await new Promise(r => setTimeout(r, 5000));
+      if (seq !== sendSeq || currentThreadId !== threadId) return;  // she's moved on
+      try {
+        const res = await fetch('/api/threads/' + threadId + '/messages');
+        const messages = await res.json();
+        // Allow for a phone clock a little off from the server's.
+        const mine = messages.map(m => m.role === 'user' && isMine(m)
+          && Date.parse(m.created_at) > sentAt - 120000).lastIndexOf(true);
+        if (mine >= 0 && messages[mine + 1] && messages[mine + 1].role === 'assistant') {
+          await loadThread(threadId);
+          return;
+        }
+      } catch(e) {}
+    }
+    appendMessage('gary', '*Something went wrong. Gary appears to be indisposed.*', null);
   }
 
   async function sendWithFiles(caption) {
@@ -755,6 +784,7 @@
     fileInput.value = '';
     autoResize(fileInput);
     clearFile();
+    const sentAt = Date.now(), seq = ++sendSeq;
     try {
       const res = await fetch('/api/upload', { method: 'POST', body: formData });
       const data = await res.json();
@@ -774,7 +804,7 @@
       }
     } catch(e) {
       hideTyping();
-      appendMessage('gary', '*Something went wrong. Gary appears to be indisposed.*', null);
+      recoverReply(currentThreadId, seq, m => m.content.startsWith('[Uploaded:'), sentAt);
     }
     isLoading = false;
     document.getElementById('sendBtn').disabled = false;

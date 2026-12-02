@@ -130,7 +130,8 @@ CHECK_RARITY_TOOL = {
         "tiers shift daily. Without one, this can only rule words out: 'not ruled "
         "out' is no promise, and plenty of those turn out epic, so never claim a "
         "tier yourself. An unverified word may not be real, so say so if you offer "
-        "it at all."
+        "it at all, but never tell Chelsea a word doesn't exist: the most you know "
+        "is that it isn't in your lists, and she has proven plenty of those real."
     ),
     "input_schema": {
         "type": "object",

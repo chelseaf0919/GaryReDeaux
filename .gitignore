@@ -30,3 +30,6 @@ venv/
 # OS
 .DS_Store
 Thumbs.db
+
+# Vault snapshot taken before Claude Code corrected it (personal)
+vault_backup_*.json
