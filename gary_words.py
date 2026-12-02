@@ -31,7 +31,8 @@ INFLECTIONS = [("iest", ["y"]), ("ier", ["y"]), ("ies", ["y"]), ("ied", ["y"]),
                ("est", ["", "e"]), ("er", ["", "e"]), ("es", ["", "e"]),
                ("ed", ["", "e"]), ("ing", ["", "e"]), ("s", [""])]
 
-TIERS = "outlier|legendary|leg|epic|rare|uncommon|common"
+TIERS = "outlier|out|legendary|leg|epic|rare|uncommon|common"
+SHORT_TIERS = {"out": "outlier", "leg": "legendary"}
 # word (outlier), word(leg), word (leg/encore), word (outlier, but an encore)
 # or a list, one per line or comma-separated: Word- outlier, Word-leg, Word: epic
 TIER_REPORT = re.compile(
@@ -41,7 +42,7 @@ TIER_REPORT = re.compile(
 )
 REPORT_SEARCH = ",".join(
     f'content.ilike."%{mark}{tier}%"'
-    for tier in TIERS.split("|") if tier != "legendary"  # "leg" already covers it
+    for tier in TIERS.split("|") if tier not in ("outlier", "legendary")  # "out"/"leg" cover them
     for mark in ("(", "-", "- ", ": ")
 )
 
@@ -103,7 +104,7 @@ def reported_tiers() -> dict:
     for row in rows:  # newest first, so the latest report wins
         for match in reversed(TIER_REPORT.findall(row["content"])):
             word, tier = match[0] or match[2], match[1] or match[3]
-            tier = "legendary" if tier.lower() == "leg" else tier.lower()
+            tier = SHORT_TIERS.get(tier.lower(), tier.lower())
             tiers.setdefault(word.lower(), tier)
     return tiers
 
