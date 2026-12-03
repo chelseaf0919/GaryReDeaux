@@ -155,7 +155,10 @@ TIER_ORDER = ("outlier", "legendary", "epic", "rare", "uncommon", "common")
 
 
 def is_outlier_chat(user_message: str, history: list, lookback: int = 6) -> bool:
-    texts = [user_message] + [m["content"] for m in history[-lookback:] if isinstance(m.get("content"), str)]
+    # Only Chelsea's messages count: every morning brief lists "Outlier Live
+    # Daily" on her schedule, which loaded the vault into whole brief chats.
+    texts = [user_message] + [m["content"] for m in history[-lookback:]
+                              if m.get("role") == "user" and isinstance(m.get("content"), str)]
     return any(OUTLIER_TOPIC.search(t) for t in texts)
 
 
@@ -1294,6 +1297,9 @@ def get_profile_memory():
         return {}
 
 
+# Memory excerpts were ~100k characters a message, about 70% of what each Opus
+# message cost. Gary can search past chats himself for anything this leaves out.
+MEMORY_CHAR_BUDGET = int(os.environ.get("GARY_MEMORY_CHARS", 24000))
 STRONG_MATCH_THRESHOLD = 0.62
 STRONG_MATCH_EXPAND_LIMIT = 15
 STRONG_MATCH_MAX_CONVOS = 2
@@ -1580,7 +1586,15 @@ def build_context(memories):
         section = "\n\n## Relevant Memory -- Past Conversations\n"
         section += "These are real past conversations retrieved because they relate to what Chelsea just said.\n"
         section += "They are in chronological order. Use them to inform your response.\n"
-        chunks_sorted = sorted(chunks, key=lambda c: (
+        # Best matches come first from search_memory_chunks; keep those that fit.
+        kept, used = [], 0
+        for chunk in chunks:
+            size = len(chunk.get("chunk_text", ""))
+            if kept and used + size > MEMORY_CHAR_BUDGET:
+                continue
+            kept.append(chunk)
+            used += size
+        chunks_sorted = sorted(kept, key=lambda c: (
             c.get("conversation_date") or "",
             c.get("chunk_index") or 0
         ))
