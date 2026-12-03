@@ -9,6 +9,7 @@ sorted chronologically with timestamps.
 import os
 import re
 import sys
+import json
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -31,7 +32,12 @@ if hasattr(sys.stdout, "reconfigure"):
 
 # -- CONFIG -------------------------------------------------------------------
 
-MODEL           = "claude-sonnet-5"
+# Chelsea picked Opus blind over Sonnet 5 and 5.5 in every voice sample (Dec 2026).
+# Gary's calls rely on mid-conversation system messages, which Sonnet 5 rejects.
+MODEL           = "claude-opus-5-5"
+EFFORT          = "medium"   # what the comparison ran at; Opus 5.5's default
+FALLBACK_BETA   = "server-side-fallback-2026-07-01"
+CACHE           = {"type": "ephemeral"}  # 5 min: 92% of her messages come within that
 # Thinking counts against this, and hard requests can spend all of it thinking,
 # which leaves no reply at all. It was 4096, which did exactly that.
 MAX_TOKENS      = 16000
@@ -435,16 +441,17 @@ _brief_lock = threading.Lock()    # held while a brief is being written
 _brief_done_for = None            # local date of the last brief sent (or found already sent)
 _brief_retry_after = 0.0
 
-BRIEF_TOOL = {
-    "name": "send_morning_brief",
-    "description": "Send Chelsea today's morning brief.",
-    "input_schema": {
+# Structured output rather than a forced tool call, which Opus 5.5 rejects.
+BRIEF_FORMAT = {
+    "type": "json_schema",
+    "schema": {
         "type": "object",
         "properties": {
             "word": {"type": "string", "description": "The rare word of the day -- just the word itself."},
             "message": {"type": "string", "description": "The full brief, exactly as she'll read it on her phone."},
         },
         "required": ["word", "message"],
+        "additionalProperties": False,
     },
 }
 
@@ -492,15 +499,14 @@ def compose_daily_brief(today, used_words: list):
     client = Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"))
     rejected = []
     for _ in range(BRIEF_WORD_ATTEMPTS):
-        response = client.messages.create(
-            model=MODEL,
-            max_tokens=2000,
+        response = ask_claude(
+            client,
+            max_tokens=MAX_TOKENS,  # thinking counts against this too
             system=build_system_prompt(memories),
-            tools=[BRIEF_TOOL],
-            tool_choice={"type": "tool", "name": "send_morning_brief"},
+            output_config={"format": BRIEF_FORMAT},
             messages=[{"role": "user", "content": brief_prompt(today, schedule, used_words + rejected)}],
         )
-        brief = next(b.input for b in response.content if b.type == "tool_use")
+        brief = json.loads(next(b.text for b in response.content if b.type == "text"))
         word = brief["word"].strip().strip("\"'.").lower()
         # Too common, or possibly invented: have him pick again. If he never
         # lands one, the last try still goes out rather than losing the brief.
@@ -1469,32 +1475,24 @@ def format_date(iso_string):
         return iso_string[:10]
 
 
-def build_system_prompt(memories):
-    from datetime import datetime, timezone
-    parts = [GARY_IDENTITY]
-
-    parts.append(
-        f"\n\n## Right Now\nIt is currently {format_local(datetime.now(timezone.utc))} "
-        f"in Chelsea's timezone ({GARY_TIMEZONE})."
-    )
-    parts.append(
-        "\n\n## Your Chat History\nYou can search and read every past chat with "
+# Gary's standing instructions. They're identical from message to message so the
+# API can cache them, and the chat history after them; everything that changes per
+# message comes from build_context() and is sent after the history.
+STATIC_SYSTEM = (
+    GARY_IDENTITY
+    + "\n\n## Your Chat History\nYou can search and read every past chat with "
         "Chelsea yourself, with search_past_chats and read_past_chat. The memory "
         "sections below are only an automatic guess at what's relevant. When she "
         "brings up an earlier conversation they don't cover, look it up rather "
         "than guessing or telling her you can't remember."
-    )
-    parts.append(
-        "\n\n## Files She Uploads\nWhen Chelsea uploads images, screenshots, PDFs, "
+    + "\n\n## Files She Uploads\nWhen Chelsea uploads images, screenshots, PDFs, "
         "Word documents, or text files, their contents arrive inside her message on "
         "that turn, so you can read them then even though you have no separate "
         "file tool. Excel files don't come through. In earlier messages you only "
         "see '[Uploaded: filename]': you no longer have those contents, so don't "
         "describe them beyond what you said at the time, and ask her to upload "
         "again if you need them."
-    )
-    parts.append(
-        "\n\n## Getting Things Right\n"
+    + "\n\n## Getting Things Right\n"
         "- Only say you saved, logged, checked, or looked something up if you made "
         "that tool call in this reply and it worked.\n"
         "- The memory sections below are excerpts from other conversations. Don't "
@@ -1503,7 +1501,22 @@ def build_system_prompt(memories):
         "- When you get something wrong, say so in a sentence, fix it, and carry on "
         "in your own voice. No groveling, no tallying your failures, no promises "
         "to do better next time."
-    )
+)
+
+
+def build_system_prompt(memories):
+    """The whole prompt as one string, for one-off calls like the morning brief."""
+    return STATIC_SYSTEM + "\n\n" + build_context(memories)
+
+
+def build_context(memories):
+    """Everything that changes from message to message: the time, memories, the
+    Outlier vault. Sent after the chat history so it doesn't break the cache."""
+    from datetime import datetime, timezone
+    parts = [
+        f"## Right Now\nIt is currently {format_local(datetime.now(timezone.utc))} "
+        f"in Chelsea's timezone ({GARY_TIMEZONE})."
+    ]
     outlier = memories.get("outlier")
     if outlier:
         parts.append(outlier)
@@ -1614,7 +1627,33 @@ def extract_text_from_response(response):
 
 # -- API CALL (with optional search) ------------------------------------------
 
-def call_gary(client, system_prompt, messages, use_search=False):
+def ask_claude(client, **kwargs):
+    """Every Gary call: the chosen model and effort, retried on a backup model
+    (picked by the API) if a safety check declines the request."""
+    output_config = {"effort": EFFORT, **kwargs.pop("output_config", {})}
+    return client.beta.messages.create(
+        model=MODEL, betas=[FALLBACK_BETA], fallbacks="default",
+        output_config=output_config, **kwargs)
+
+
+def with_cache_point(messages):
+    """Mark the newest message, so next turn everything up to it is read from cache."""
+    *earlier, last = messages
+    content = last["content"]
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content, "cache_control": CACHE}]
+    else:
+        content = [*content[:-1], {**content[-1], "cache_control": CACHE}]
+    return [*earlier, {**last, "content": content}]
+
+
+def blocks_to_echo(content):
+    """After a fallback mid-reply, only text from before the switch may be sent back."""
+    switch = max((i for i, b in enumerate(content) if b.type == "fallback"), default=-1)
+    return [b for i, b in enumerate(content) if i >= switch or b.type == "text"]
+
+
+def call_gary(client, context, messages, use_search=False):
     """
     Make the API call. The save-memory tool is always available so Chelsea
     can ask Gary to save/file something in any conversation; web search is
@@ -1629,11 +1668,13 @@ def call_gary(client, system_prompt, messages, use_search=False):
     if use_search:
         tools.append(WEB_SEARCH_TOOL)
 
+    system = [{"type": "text", "text": STATIC_SYSTEM, "cache_control": CACHE}]
+    messages = with_cache_point(messages) + [{"role": "system", "content": context}]
     while True:
-        response = client.messages.create(
-            model=MODEL,
+        response = ask_claude(
+            client,
             max_tokens=MAX_TOKENS,
-            system=system_prompt,
+            system=system,
             tools=tools,
             messages=messages
         )
@@ -1641,12 +1682,13 @@ def call_gary(client, system_prompt, messages, use_search=False):
         if response.stop_reason != "tool_use":
             break
 
+        content = blocks_to_echo(response.content)
         messages.append({
             "role": "assistant",
-            "content": response.content
+            "content": content
         })
         tool_results = []
-        for block in response.content:
+        for block in content:
             if not (hasattr(block, "type") and block.type == "tool_use"):
                 continue
             print(f"Gary used {block.name}")  # so "did he really check?" can be answered
@@ -1683,6 +1725,9 @@ def call_gary(client, system_prompt, messages, use_search=False):
                 "content": tool_results
             })
 
+    if response.stop_reason == "refusal":  # declined even on the backup model
+        print(f"Gary's reply was declined: {response.stop_details}")
+        return "[That one got declined by the model's safety check, even on the backup model. Try wording it differently.]"
     text = extract_text_from_response(response)
     if response.stop_reason == "max_tokens":
         print(f"Gary hit the {MAX_TOKENS} token limit ({len(text)} chars of reply)")
@@ -1706,7 +1751,7 @@ class GaryCore:
         memories = retrieve_memories(query)
         if is_outlier_chat(user_message, self.conversation_history):
             memories["outlier"] = outlier_vault_section()
-        system_prompt = build_system_prompt(memories)
+        context = build_context(memories)
 
         self.conversation_history.append({
             "role": "user",
@@ -1716,7 +1761,7 @@ class GaryCore:
         use_search = should_search(user_message)
         gary_response = call_gary(
             self.client,
-            system_prompt,
+            context,
             list(self.conversation_history),
             use_search=use_search
         )
@@ -1735,7 +1780,7 @@ class GaryCore:
         memories = retrieve_memories(query)
         if is_outlier_chat(caption, self.conversation_history):
             memories["outlier"] = outlier_vault_section()
-        system_prompt = build_system_prompt(memories)
+        context = build_context(memories)
 
         content = list(content_blocks)
         if caption:
@@ -1751,7 +1796,7 @@ class GaryCore:
         use_search = should_search(caption)
         gary_response = call_gary(
             self.client,
-            system_prompt,
+            context,
             list(self.conversation_history),
             use_search=use_search
         )
